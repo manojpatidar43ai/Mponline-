@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Tilt Catch</title>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif;background:#14213d;color:#fff;text-align:center;overflow:hidden;user-select:none}
+  .screen{display:none;padding:20px}
+  button,input{font-size:1.4rem;padding:14px 24px;margin:8px;border-radius:12px;border:0}
+  button{background:#fca311;font-weight:700}
+  input{width:6ch;text-align:center}
+  canvas{display:block;margin:auto;background:#1d3557;max-width:100vw;max-height:75vh}
+  #code{font-size:3rem;letter-spacing:.3em;color:#fca311}
+  #pad{width:90%;margin-top:30px}
+</style>
+</head>
+<body>
+<div id="home" class="screen" style="display:block">
+  <h1>Tilt Catch</h1>
+  <button id="hostBtn">This is the TV / laptop</button>
+  <p>or join from your phone:</p>
+  <input id="joinCode" inputmode="numeric" maxlength="4" placeholder="Code">
+  <button id="joinBtn">Join</button>
+  <p id="homeMsg"></p>
+</div>
+
+<div id="tv" class="screen">
+  <div>Room code: <span id="code">....</span></div>
+  <p id="tvMsg">Connecting...</p>
+  <canvas id="game" width="900" height="500"></canvas>
+  <button id="startBtn">Start 60s round</button>
+</div>
+
+<div id="phone" class="screen">
+  <h2 id="phoneMsg">Connecting...</h2>
+  <button id="sensorBtn">Enable tilt</button>
+  <p>Hold the phone upright and tilt left or right.<br>No tilt? Drag the slider.</p>
+  <input id="pad" type="range" min="0" max="1" step="0.01" value="0.5">
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIX = 'tiltcatch-demo-';
+const COLORS = ['#fca311', '#4cc9f0', '#80ed99', '#f72585'];
+
+function show(id) {
+  document.querySelectorAll('.screen').forEach(s => s.style.display = 'none');
+  $(id).style.display = 'block';
+}
+
+/* ---------- TV / laptop ---------- */
+const players = new Map();
+let items = [], timeLeft = 0, last = 0, spawnIn = 0;
+
+function host() {
+  show('tv');
+  const code = String(Math.floor(1000 + Math.random() * 9000));
+  const peer = new Peer(PREFIX + code);
+  peer.on('open', () => {
+    $('code').textContent = code;
+    $('tvMsg').textContent = 'Open this page on your phone and enter the code (up to 4 players)';
+  });
+  peer.on('error', e => $('tvMsg').textContent = 'Connection error: ' + e.type + '. Reload to retry.');
+  peer.on('connection', conn => {
+    conn.on('open', () => {
+      const used = [...players.values()].map(p => p.slot);
+      const slot = [0, 1, 2, 3].find(i => !used.includes(i));
+      if (slot === undefined) return conn.close();
+      players.set(conn.peer, { slot, x: 0.5, score: 0, conn });
+      conn.send({ slot });
+    });
+    conn.on('data', d => {
+      const p = players.get(conn.peer);
+      if (p && Number.isFinite(d.x)) p.x = Math.max(0, Math.min(1, d.x));
+    });
+    conn.on('close', () => players.delete(conn.peer));
+  });
+  requestAnimationFrame(loop);
+}
+
+function startRound() {
+  if (!players.size) { $('tvMsg').textContent = 'Join with a phone first'; return; }
+  players.forEach(p => p.score = 0);
+  items = []; timeLeft = 60; spawnIn = 0;
+}
+
+function loop(now) {
+  const dt = Math.min((now - last) / 1000 || 0, 0.05);
+  last = now;
+  const c = $('game'), g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+
+  if (timeLeft > 0) {
+    timeLeft -= dt;
+    spawnIn -= dt;
+    if (spawnIn <= 0) {
+      items.push({ x: 30 + Math.random() * (c.width - 60), y: -20, bomb: Math.random() < 0.2 });
+      spawnIn = 0.6;
+    }
+    items.forEach(it => {
+      it.y += 220 * dt;
+      if (it.y > c.height - 50 && it.y < c.height - 20) {
+        for (const p of players.values()) {
+          if (Math.abs(it.x - (60 + p.x * (c.width - 120))) < 70) {
+            p.score += it.bomb ? -3 : 1;
+            it.done = true;
+            if (navigator.onLine) p.conn.send({ buzz: it.bomb ? 200 : 40 });
+            break;
+          }
+        }
+      }
+    });
+    items = items.filter(it => !it.done && it.y < c.height + 20);
+  }
+
+  g.font = '36px system-ui';
+  g.textAlign = 'center';
+  items.forEach(it => g.fillText(it.bomb ? '💣' : '⭐', it.x, it.y));
+
+  g.font = '22px system-ui';
+  for (const p of players.values()) {
+    const x = 60 + p.x * (c.width - 120);
+    g.fillStyle = COLORS[p.slot];
+    g.fillRect(x - 55, c.height - 40, 110, 18);
+    g.fillText('P' + (p.slot + 1) + ': ' + p.score, 80 + p.slot * 140, 30);
+  }
+  g.fillStyle = '#fff';
+  g.fillText(timeLeft > 0 ? Math.ceil(timeLeft) + 's' : 'Press Start', c.width - 80, 30);
+  requestAnimationFrame(loop);
+}
+
+/* ---------- Phone controller ---------- */
+let link = null, x = 0.5;
+
+function join() {
+  const code = $('joinCode').value.trim();
+  if (!/^\d{4}$/.test(code)) { $('homeMsg').textContent = 'Enter the 4-digit code'; return; }
+  show('phone');
+  const peer = new Peer();
+  peer.on('error', e => $('phoneMsg').textContent = 'Could not connect (' + e.type + ')');
+  peer.on('open', () => {
+    link = peer.connect(PREFIX + code);
+    link.on('data', d => {
+      if (d.slot !== undefined) {
+        $('phoneMsg').textContent = 'You are Player ' + (d.slot + 1);
+        $('phoneMsg').style.color = COLORS[d.slot];
+      }
+      if (d.buzz && navigator.vibrate) navigator.vibrate(d.buzz);
+    });
+    link.on('close', () => $('phoneMsg').textContent = 'Disconnected. Reload to rejoin.');
+  });
+  setInterval(() => { if (link && link.open) link.send({ x }); }, 33);
+}
+
+function onTilt(e) {
+  if (e.gamma === null) return;
+  x = Math.max(0, Math.min(1, 0.5 + e.gamma / 60));  // -30° to +30° covers the screen
+  $('pad').value = x;
+}
+
+async function enableTilt() {
+  try {
+    // iPhone asks for permission; Android does not
+    if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) {
+      if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error();
+    }
+    window.addEventListener('deviceorientation', onTilt);
+    $('sensorBtn').textContent = 'Tilt on';
+  } catch {
+    $('sensorBtn').textContent = 'Tilt blocked: use slider';
+  }
+}
+
+$('hostBtn').onclick = host;
+$('joinBtn').onclick = join;
+$('startBtn').onclick = startRound;
+$('sensorBtn').onclick = enableTilt;
+$('pad').oninput = e => x = Number(e.target.value);
+</script>
+</body>
+</html>
